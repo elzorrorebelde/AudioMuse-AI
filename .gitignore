@@ -110,3 +110,5 @@ scripts/music_similarity.py
 scripts/requirements.txt
 plan.md
 handover.md
+
+/result
