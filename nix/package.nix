@@ -13,93 +13,166 @@
   openblas,
   lapack,
   postgresql,
+  chromaprint,
 }:
 
 let
   python = python312;
 
-  pythonEnv = python.withPackages (
-    ps: with ps; [
-      numpy
-      scipy
-      numba
-      soundfile
-      flask
-      flask-cors
-      redis
-      requests
-      scikit-learn
-      rq
-      pyyaml
-      six
-      rapidfuzz
-      psycopg2
-      ftfy
-      flasgger
-      sqlglot
-      google-genai
-      pydub
-      psutil
-      onnx
-      onnxruntime
-      resampy
-      librosa
-      mutagen
-      flatbuffers
-      packaging
-      protobuf
-      sympy
-      mcp
-      httpx
-      transformers
-      sentencepiece
-      pyjwt
-      argon2-cffi
-      gunicorn
-      zstandard
-      umap-learn
-      opentelemetry-api
-      opentelemetry-sdk
-    ]
+  # Runtime dependencies mirror requirements/common.txt (the container set;
+  # onnxruntime comes from nixpkgs instead of requirements/cpu.txt).
+  #
+  # Note: rq/redis are gone since v3.x (the queue is Postgres LISTEN/NOTIFY
+  # based, see taskqueue/), and pydub/laion-clap/voyager are no longer used.
+  degNames = [
+    "numpy"
+    "scipy"
+    "numba"
+    "numkong"
+    "soundfile"
+    "av"
+    "flask"
+    "flask-cors"
+    "requests"
+    "scikit-learn"
+    "pyyaml"
+    "six"
+    "rapidfuzz"
+    "psycopg2"
+    "ftfy"
+    "flasgger"
+    "sqlglot"
+    "google-genai"
+    "umap-learn"
+    "psutil"
+    "onnx"
+    "onnxruntime"
+    "librosa"
+    "soxr"
+    "flatbuffers"
+    "packaging"
+    "protobuf"
+    "sympy"
+    "httpx"
+    "transformers"
+    "huggingface-hub"
+    "tokenizers"
+    "langdetect"
+    "pyjwt"
+    "argon2-cffi"
+    "gunicorn"
+    "cryptography"
+    "zstandard"
+    "wn"
+    # mistralai 1.x runtime deps (the SDK itself is vendored below because
+    # nixpkgs ships 3.x and the project pins <2.0.0)
+    "eval-type-backport"
+    "invoke"
+    "pydantic"
+    "python-dateutil"
+    "typing-inspection"
+    "opentelemetry-api"
+    "opentelemetry-sdk"
+    "opentelemetry-exporter-otlp-proto-http"
+  ];
+
+  # nixpkgs runs every package's upstream test suite and wires its test-only
+  # dependencies into the build. That drags in a multi-GB tree (polars, duckdb,
+  # ibis, pyspark, selenium, torch, datasets...) which is useless at runtime and
+  # does not even build reliably in the sandbox (flaky concurrency tests).
+  # Strip the test suites and keep only the actual build tools.
+  stripTestInputs = drv: drv.overridePythonAttrs (old: {
+    doCheck = false;
+    checkInputs = [ ];
+    nativeCheckInputs = [ ];
+    nativeBuildInputs = builtins.filter (
+      n:
+      let
+        name = n.pname or n.name or "";
+      in
+      lib.any (prefix: lib.hasPrefix prefix name) [
+        # nixpkgs build/install hooks
+        "python"
+        "pypa-"
+        "wrap-python"
+        "ensure-newer"
+        "setuptools"
+        "pip-"
+        "wheel"
+        "installer"
+        # PEP 517 build backends
+        "hatch"
+        "flit"
+        "poetry"
+        "pdm"
+        "uv-build"
+        "scikit-build"
+        "meson"
+        "maturin"
+        # build-time code generation / native toolchains
+        "cython"
+        "cffi"
+        "numpy"
+        "pybind11"
+        "nanobind"
+        "protobuf"
+        "packaging"
+        "cmake"
+        "ninja"
+        "pkg-config"
+        "patchelf"
+        "rustc"
+        "cargo"
+        "autoconf"
+        "automake"
+        "libtool"
+        "bison"
+        "flex"
+        "make"
+        "perl"
+        "sed"
+        "which"
+      ]
+    ) (old.nativeBuildInputs or [ ]);
+  });
+
+  # Only these packages are re-built with their test suites stripped: they are
+  # the ones whose checkInputs pull the multi-GB test-only trees (or fail to
+  # build in the sandbox). Everything else stays byte-for-byte the nixpkgs
+  # build, so it comes straight from the binary cache.
+  testInputsToStrip = [
+    "httpcore2"
+    "httpx2"
+    "librosa"
+    "narwhals"
+    "safetensors"
+    "sqlglot"
+    "tokenizers"
+    "tqdm"
+    "transformers"
+    "wn"
+  ];
+
+  pythonPackages = python312Packages.overrideScope (
+    final: prev: lib.genAttrs testInputsToStrip (name: stripTestInputs prev.${name})
   );
 
-  # Pre-fetched wheels for packages not in nixpkgs
-  python-mpd2-wheel = fetchurl {
-    url = "https://files.pythonhosted.org/packages/8e/6d/1b9e1c203057c9a7fa6971db3605188a8ef1120ca305e4878c960ab6e2d3/python_mpd2-3.1.1-py2.py3-none-any.whl";
-    hash = "sha256-hr8RAKCxNZWddKmnpYzwUVvzC7VOslrm+44XXlAwD8M=";
+  pythonEnv = python.withPackages (_: builtins.map (n: pythonPackages.${n}) degNames);
+
+  # Packages not in nixpkgs (or pinned by the project): installed from
+  # pre-fetched wheels because the Nix sandbox has no network access.
+  stopwords-wheel = fetchurl {
+    url = "https://files.pythonhosted.org/packages/83/39/a4b6e68ba1df2848a28b195ae32626b7a4ae6fb3fd156c078cfdad3ab1dd/stopwords-1.0.2-py2.py3-none-any.whl";
+    hash = "sha256-ng327dFmQBG3d19ItBY88cdB4wEQVt4rKccdYopzMbE=";
   };
 
-  voyager-wheel =
-    let
-      wheels = {
-        "x86_64-linux" = {
-          url = "https://files.pythonhosted.org/packages/b7/13/a772a9a2d4cc427f6b4ae2aca65e50ec99f7bb6037c346cc22a07bc4a326/voyager-2.1.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl";
-          hash = "sha256-lBW5ySO6xJPVxo1VrlXEKJFTwj+fR4Qik03mGsuvTAE=";
-        };
-        "aarch64-linux" = {
-          url = "https://files.pythonhosted.org/packages/91/87/f3ed4ebeeff371b0b759c277025379dbcb5dbf00083df6c03f5c9727b6cd/voyager-2.1.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl";
-          hash = "sha256-zd9TWdioi9X8EvxxwOf9My5NodltrIrkRbATiHHNKLI=";
-        };
-      };
-      system = stdenvNoCC.hostPlatform.system;
-    in
-    fetchurl (wheels.${system} or (throw "Unsupported system for voyager wheel: ${system}"));
-
-  laion-clap-wheel = fetchurl {
-    url = "https://files.pythonhosted.org/packages/ab/ea/6fb3d90bc1d85e6039506c248009e7f195456b81efa0a7aa413b3e13eb04/laion_clap-1.1.7-py3-none-any.whl";
-    hash = "sha256-VFECT7lWOm94GUVkgVHSNChFwOBu+5MExKngiuVxEgk=";
-  };
-
-  # nixpkgs mistralai is v2.x but project needs <2.0.0
+  # nixpkgs mistralai is 3.x but the project needs >=1.11.1,<2.0.0
+  # (requirements/common.txt).
   mistralai-wheel = fetchurl {
-    url = "https://files.pythonhosted.org/packages/f9/26/71cca7ceb9d5956511a560c98ba48562bf45ab6dd4dc0a026d2298ee60cf/mistralai-1.11.1-py3-none-any.whl";
-    hash = "sha256-w2LM2IQESL89unyI69loPQdvAogpjdh6UeTL3ubq+sE=";
+    url = "https://files.pythonhosted.org/packages/c9/f9/98d825105c450b9c67c27026caa374112b7e466c18331601d02ca278a01b/mistralai-1.12.4-py3-none-any.whl";
+    hash = "sha256-e2n8vDBkNkka0zd/verVJ8nzoM4UXsApvwTGMI/yzKY=";
   };
 
-  # pozalabs-pydub is a fork of pydub fixing a Python 3.12 SyntaxWarning.
-  # nixpkgs pydub (already in pythonEnv) works fine — the warning is cosmetic.
-
-  # Packages not in nixpkgs — installed from pre-fetched wheels
   pipVendor = stdenvNoCC.mkDerivation {
     pname = "audiomuse-ai-pip-vendor";
     version = "0.1.0";
@@ -119,10 +192,8 @@ let
 
       # Create a directory with properly-named wheels (strip Nix store hash prefix)
       mkdir -p wheels
-      cp ${python-mpd2-wheel} wheels/python_mpd2-3.1.1-py2.py3-none-any.whl
-      cp ${voyager-wheel} wheels/voyager-2.1.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-      cp ${laion-clap-wheel} wheels/laion_clap-1.1.7-py3-none-any.whl
-      cp ${mistralai-wheel} wheels/mistralai-1.11.1-py3-none-any.whl
+      cp ${stopwords-wheel} wheels/stopwords-1.0.2-py2.py3-none-any.whl
+      cp ${mistralai-wheel} wheels/mistralai-1.12.4-py3-none-any.whl
 
       # Install from local wheel directory (no network needed)
       ${python}/bin/python -m pip install \
@@ -131,10 +202,8 @@ let
         --find-links wheels/ \
         --target $out/lib/${python.libPrefix}/site-packages \
         --no-cache-dir \
-        python-mpd2 \
-        voyager==2.1.0 \
-        laion-clap \
-        mistralai==1.11.1
+        stopwords==1.0.2 \
+        mistralai==1.12.4
     '';
 
     installPhase = "true";
@@ -142,44 +211,38 @@ let
     meta.description = "Pip-vendored Python packages for AudioMuse-AI";
   };
 
+  # Whole repository minus development-only trees. A whitelist kept breaking
+  # whenever a new runtime package/directory appeared at the root (error/,
+  # lyrics/, taskqueue/, plugin/, the JSON catalogues...), so anything the
+  # application needs at runtime is copied and only the heavy dev folders are
+  # left out.
   appSrc = lib.cleanSourceWith {
     src = ./..;
     filter =
       path: type:
       let
-        baseName = baseNameOf path;
-        relPath = lib.removePrefix (toString ./..) path;
+        rel = lib.removePrefix (toString ./.. + "/") (toString path);
+        top = lib.head (lib.splitString "/" rel);
       in
-      # Include Python files at root
-      (type == "regular" && lib.hasSuffix ".py" baseName && !lib.hasPrefix "/nix" relPath)
-      # Include key directories
-      || (
-        type == "directory"
-        && builtins.elem baseName [
-          "templates"
-          "static"
-          "tasks"
-          "query"
-          "student_clap"
-          "requirements"
-        ]
-      )
-      # Include everything inside included directories
-      || (
-        lib.hasPrefix "/templates" relPath
-        || lib.hasPrefix "/static" relPath
-        || lib.hasPrefix "/tasks" relPath
-        || lib.hasPrefix "/query" relPath
-        || lib.hasPrefix "/student_clap" relPath
-      )
-      # Include JSON data file
-      || (type == "regular" && baseName == "mood_centroids_real_080_clap.json");
+      !builtins.elem top [
+        ".git"
+        ".github"
+        "test"
+        "screenshot"
+        "docs"
+        "native-build"
+        "nix"
+        "deployment"
+        "scripts"
+        "__pycache__"
+      ]
+      && !(lib.hasSuffix ".pyc" rel);
   };
 
 in
 stdenvNoCC.mkDerivation {
   pname = "audiomuse-ai";
-  version = "1.0.4";
+  version = "3.8.2";
 
   src = appSrc;
 
@@ -192,7 +255,8 @@ stdenvNoCC.mkDerivation {
     libsamplerate
     openblas
     lapack
-    postgresql.lib
+    postgresql
+    chromaprint
   ];
 
   installPhase = ''
@@ -209,11 +273,18 @@ stdenvNoCC.mkDerivation {
       --prefix PYTHONPATH : "${pythonEnv}/${python.sitePackages}"
       --prefix PYTHONPATH : "${pipVendor}/lib/${python.libPrefix}/site-packages"
       --prefix PYTHONPATH : "$out/lib/audiomuse-ai"
-      --prefix PATH : "${lib.makeBinPath [ ffmpeg ]}"
+      --prefix PATH : "${lib.makeBinPath [ ffmpeg postgresql chromaprint ]}"
+      --set PYTHONUNBUFFERED "1"
       --set EMBEDDING_MODEL_PATH "${models}/model/musicnn_embedding.onnx"
       --set PREDICTION_MODEL_PATH "${models}/model/musicnn_prediction.onnx"
       --set CLAP_AUDIO_MODEL_PATH "${models}/model/model_epoch_36.onnx"
       --set CLAP_TEXT_MODEL_PATH "${models}/model/clap_text_model.onnx"
+      --set CLAP_SAE_ENCODER_PATH "${models}/model/dclap_sae_k20_d1024_best_encoder.onnx"
+      --set CLAP_SAE_MODEL_PATH "${models}/model/dclap_sae_k20_d1024_best_decoder.onnx"
+      --set BEAT_THIS_MODEL_PATH "${models}/model/beat_this_small.onnx"
+      --set NEURAL_FINGERPRINT_MODEL_PATH "${models}/model/neural_fingerprint.onnx"
+      --set NEURAL_FINGERPRINT_CODEBOOK_PATH "${models}/model/neural_fingerprint_pq.npz"
+      --set LYRICS_MODEL_DIR "${models}/model"
       --set HF_HOME "${models}/cache/huggingface"
       --set HF_HUB_OFFLINE "1"
       --set TRANSFORMERS_OFFLINE "1"
@@ -228,23 +299,23 @@ stdenvNoCC.mkDerivation {
     # Default queue worker
     makeWrapper ${pythonEnv}/bin/python $out/bin/audiomuse-ai-worker-default \
       "''${commonArgs[@]}" \
-      --set AUDIOMUSE_ROLE "worker" \
+      --set SERVICE_TYPE "worker" \
       --chdir "$out/lib/audiomuse-ai" \
-      --add-flags "$out/lib/audiomuse-ai/rq_worker.py"
+      --add-flags "-m taskqueue.worker --queue default"
 
     # High priority queue worker
     makeWrapper ${pythonEnv}/bin/python $out/bin/audiomuse-ai-worker-high \
       "''${commonArgs[@]}" \
-      --set AUDIOMUSE_ROLE "worker" \
+      --set SERVICE_TYPE "worker" \
       --chdir "$out/lib/audiomuse-ai" \
-      --add-flags "$out/lib/audiomuse-ai/rq_worker_high_priority.py"
+      --add-flags "-m taskqueue.worker --queue high"
 
-    # Janitor
-    makeWrapper ${pythonEnv}/bin/python $out/bin/audiomuse-ai-janitor \
+    # Queue maintenance (stale row cleanup, orphan reclaim)
+    makeWrapper ${pythonEnv}/bin/python $out/bin/audiomuse-ai-maintenance \
       "''${commonArgs[@]}" \
-      --set AUDIOMUSE_ROLE "worker" \
+      --set SERVICE_TYPE "worker" \
       --chdir "$out/lib/audiomuse-ai" \
-      --add-flags "$out/lib/audiomuse-ai/rq_janitor.py"
+      --add-flags "-m taskqueue.maintenance"
 
     runHook postInstall
   '';
@@ -252,7 +323,7 @@ stdenvNoCC.mkDerivation {
   meta = with lib; {
     description = "AI-powered music analysis and playlist generation";
     homepage = "https://github.com/NeptuneHub/AudioMuse-AI";
-    license = licenses.gpl3;
+    license = licenses.agpl3Only;
     platforms = platforms.linux;
     mainProgram = "audiomuse-ai-flask";
   };

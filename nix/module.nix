@@ -16,17 +16,25 @@ let
     ;
   cfg = config.services.audiomuse-ai;
 
+  stateDir = "/var/lib/audiomuse-ai";
+
   # Build the common environment variables shared by all services
   commonEnv = {
     POSTGRES_HOST = cfg.postgresql.host;
     POSTGRES_PORT = toString cfg.postgresql.port;
     POSTGRES_USER = cfg.postgresql.user;
     POSTGRES_DB = cfg.postgresql.database;
-    REDIS_URL = "redis://${cfg.redis.host}:${toString cfg.redis.port}/0";
     TEMP_DIR = cfg.tempDir;
+    APP_DATA_DIR = stateDir;
+    # Writable cache for the CLAP text-label embeddings. config.py defaults it
+    # to LYRICS_MODEL_DIR, which lives read-only in the Nix store.
+    CLAP_OTHER_FEATURES_CACHE_DIR = "${stateDir}/cache";
     MEDIASERVER_TYPE = cfg.mediaServer.type;
     AI_MODEL_PROVIDER = cfg.aiModelProvider;
     PYTHONUNBUFFERED = "1";
+    # NixOS runs one systemd unit per role; there is no supervisord to ask for
+    # a restart, so config changes must not try to call supervisorctl.
+    DISABLE_FLASK_RESTART = "true";
   }
   // lib.optionalAttrs (cfg.mediaServer.url != "") {
     "${lib.toUpper cfg.mediaServer.type}_URL" = cfg.mediaServer.url;
@@ -52,7 +60,7 @@ let
     PrivateTmp = true;
     ReadWritePaths = [
       cfg.tempDir
-      "/var/lib/audiomuse-ai"
+      stateDir
     ];
   }
   // lib.optionalAttrs (cfg.environmentFile != null) {
@@ -61,8 +69,7 @@ let
 
   # Service dependencies
   serviceDeps =
-    optional cfg.postgresql.createLocally "audiomuse-ai-db-setup.service"
-    ++ optional cfg.redis.createLocally "redis-audiomuse-ai.service";
+    optional cfg.postgresql.createLocally "audiomuse-ai-db-setup.service";
 
 in
 {
@@ -113,27 +120,6 @@ in
       };
     };
 
-    # --- Redis ---
-    redis = {
-      host = mkOption {
-        type = types.str;
-        default = "localhost";
-        description = "Redis host.";
-      };
-
-      port = mkOption {
-        type = types.port;
-        default = 6379;
-        description = "Redis port.";
-      };
-
-      createLocally = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Whether to create a local Redis instance.";
-      };
-    };
-
     # --- Secrets ---
     environmentFile = mkOption {
       type = types.nullOr types.path;
@@ -164,6 +150,7 @@ in
           "lyrion"
           "mpd"
           "emby"
+          "plex"
         ];
         default = "jellyfin";
         description = "Type of media server to connect to.";
@@ -193,7 +180,7 @@ in
     gpu.enable = mkOption {
       type = types.bool;
       default = false;
-      description = "Enable GPU acceleration (requires NVIDIA GPU and CUDA).";
+      description = "Enable GPU acceleration for clustering (sets USE_GPU_CLUSTERING).";
     };
 
     # --- Workers ---
@@ -241,7 +228,7 @@ in
     # --- Temp directory ---
     tempDir = mkOption {
       type = types.str;
-      default = "/var/lib/audiomuse-ai/temp_audio";
+      default = "${stateDir}/temp_audio";
       description = "Directory for temporary audio files.";
     };
 
@@ -264,16 +251,17 @@ in
     users.users.audiomuse-ai = {
       isSystemUser = true;
       group = "audiomuse-ai";
-      home = "/var/lib/audiomuse-ai";
+      home = stateDir;
       createHome = true;
       description = "AudioMuse-AI service user";
     };
 
     users.groups.audiomuse-ai = { };
 
-    # --- Temp directory ---
+    # --- Temp and cache directories ---
     systemd.tmpfiles.rules = [
       "d ${cfg.tempDir} 0750 audiomuse-ai audiomuse-ai -"
+      "d ${stateDir}/cache 0750 audiomuse-ai audiomuse-ai -"
     ];
 
     # --- PostgreSQL (local) ---
@@ -285,12 +273,6 @@ in
           name = cfg.postgresql.user;
         }
       ];
-    };
-
-    # --- Redis (local) ---
-    services.redis.servers.audiomuse-ai = mkIf cfg.redis.createLocally {
-      enable = true;
-      port = cfg.redis.port;
     };
 
     # --- All systemd services ---
@@ -305,11 +287,20 @@ in
           Type = "oneshot";
           RemainAfterExit = true;
           User = "postgres";
-          ExecStart = let
-            psql = config.services.postgresql.package + "/bin/psql";
-          in
-            "${psql} -c \"ALTER DATABASE \\\"${cfg.postgresql.database}\\\" OWNER TO \\\"${cfg.postgresql.user}\\\"\"";
+        } // lib.optionalAttrs (cfg.environmentFile != null) {
+          # The app connects over TCP, so the role created by ensureUsers needs
+          # the password from the environment file.
+          EnvironmentFile = cfg.environmentFile;
         };
+        script = let
+          psql = config.services.postgresql.package + "/bin/psql";
+        in ''
+          ${psql} -c "ALTER DATABASE \"${cfg.postgresql.database}\" OWNER TO \"${cfg.postgresql.user}\""
+
+          if [ -n "''${POSTGRES_PASSWORD:-}" ]; then
+            ${psql} -c "ALTER ROLE \"${cfg.postgresql.user}\" WITH LOGIN PASSWORD '$POSTGRES_PASSWORD'"
+          fi
+        '';
       };
 
       # --- Flask web server ---
@@ -337,9 +328,9 @@ in
         };
       };
 
-      # --- Janitor ---
-      audiomuse-ai-janitor = {
-        description = "AudioMuse-AI RQ Janitor";
+      # --- Queue maintenance (stale row cleanup, orphan reclaim) ---
+      audiomuse-ai-maintenance = {
+        description = "AudioMuse-AI Queue Maintenance";
         after = [ "network.target" ] ++ serviceDeps;
         requires = serviceDeps;
         wantedBy = [ "multi-user.target" ];
@@ -349,7 +340,7 @@ in
         };
 
         serviceConfig = commonServiceConfig // {
-          ExecStart = "${cfg.package}/bin/audiomuse-ai-janitor";
+          ExecStart = "${cfg.package}/bin/audiomuse-ai-maintenance";
         };
       };
     }

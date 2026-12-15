@@ -70,7 +70,7 @@
           imports = [ ./nix/module.nix ];
 
           config = lib.mkIf config.services.audiomuse-ai.enable {
-            services.audiomuse-ai.package = lib.mkDefault self.packages.${pkgs.system}.default;
+            services.audiomuse-ai.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
         };
 
